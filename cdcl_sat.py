@@ -6,31 +6,20 @@ Zero external dependencies (Python 3.12 standard library only).
 
 Implements:
 - Two-Watched-Literal (2WL) unit propagation
-- Implication graph & 1-UIP conflict analysis
+- Implication graph and 1-UIP conflict analysis
 - Recursive MiniSat-style learned clause minimization with abstract level pruning
-- Non-chronological backjumping
-- VSIDS branching heuristic with activity decay & indexed binary max-heap
-- Phase saving & Luby restart sequence
-- DIMACS CNF parser & serializer
-- Built-in encoders and independent exact verifiers for:
-  * Hard 9x9 Sudoku (Arto Inkala's "World's Hardest Sudoku")
-  * N-Queens (N=12)
-  * Graph 3-Coloring (Petersen graph SAT & K4 UNSAT)
-  * Pigeonhole Principle PHP-5 (6 pigeons, 5 holes -> UNSAT proof)
-  * Random 3-SAT near the phase transition (clause/var ratio ~4.26)
+- Non-chronological backjumping, VSIDS binary max-heap, phase saving, Luby restarts
+- RUP (Reverse Unit Propagation) UNSAT proof generation and independent proof checker
+- DIMACS CNF parser, serializer, CLI runner, and built-in verification benchmarks
 """
 
 from __future__ import annotations
 
+import argparse
 import random
 import time
 from dataclasses import dataclass
 from typing import Iterable, Sequence
-
-
-# ---------------------------------------------------------------------------
-# Indexed Binary Max-Heap for VSIDS Variable Ordering
-# ---------------------------------------------------------------------------
 
 
 class VarOrderHeap:
@@ -116,11 +105,6 @@ class VarOrderHeap:
         return top
 
 
-# ---------------------------------------------------------------------------
-# Luby Restart Sequence
-# ---------------------------------------------------------------------------
-
-
 def luby(i: int) -> int:
     """Return the i-th element (1-indexed) of the Luby sequence: 1, 1, 2, 1, 1, 2, 4, ..."""
     size = 1
@@ -135,11 +119,6 @@ def luby(i: int) -> int:
     return 1 << seq
 
 
-# ---------------------------------------------------------------------------
-# Solver Statistics & Result
-# ---------------------------------------------------------------------------
-
-
 @dataclass
 class SolveStats:
     decisions: int = 0
@@ -151,20 +130,12 @@ class SolveStats:
     elapsed_ms: float = 0.0
 
 
-# ---------------------------------------------------------------------------
-# CDCL SAT Solver
-# ---------------------------------------------------------------------------
-
-
 class CDCLSolver:
     """
-    Conflict-Driven Clause Learning SAT Solver.
+    Conflict-Driven Clause Learning SAT Solver with RUP UNSAT proof logging.
 
-    External API uses standard 1-indexed DIMACS signed integers:
-        +v means variable v is True, -v means variable v is False (v >= 1).
-    Internally, literal encoding maps:
-        +v -> 2*(v - 1),   -v -> 2*(v - 1) + 1
-        var(lit) = lit >> 1,  neg(lit) = lit ^ 1
+    External API uses 1-indexed DIMACS signed integers (+v True, -v False).
+    Internal literal encoding maps +v -> 2*(v-1), -v -> 2*(v-1)+1.
     """
 
     def __init__(
@@ -172,41 +143,47 @@ class CDCLSolver:
         num_vars: int,
         var_decay: float = 0.95,
         restart_base: int = 100,
+        record_proof: bool = True,
     ) -> None:
         self.num_vars = num_vars
         self.var_decay = var_decay
         self.restart_base = restart_base
+        self.record_proof = record_proof
 
         self.clauses: list[list[int]] = []
-        # watches[lit] holds clause IDs watching neg(lit); triggered when `lit` becomes TRUE
         self.watches: list[list[int]] = [[] for _ in range(2 * num_vars)]
 
-        # Assignment state: -1 unassigned, 0 False, 1 True
         self.assign: list[int] = [-1] * num_vars
         self.level: list[int] = [0] * num_vars
         self.reason: list[int] = [-1] * num_vars
-        self.phase: list[int] = [0] * num_vars  # Phase saving (default False / neg)
+        self.phase: list[int] = [0] * num_vars
 
-        # Implication trail
         self.trail: list[int] = []
         self.trail_lim: list[int] = []
         self.qhead: int = 0
 
-        # VSIDS state
         self.activity: list[float] = [0.0] * num_vars
         self.var_inc: float = 1.0
         self.order = VarOrderHeap(num_vars, self.activity)
-
-        # Conflict analysis scratch
         self._seen: bytearray = bytearray(num_vars)
 
         self.unsat: bool = False
+        self.proof: list[list[int]] = []
         self.stats = SolveStats()
 
     @staticmethod
     def _to_internal(dimacs_lit: int) -> int:
         v = abs(dimacs_lit) - 1
         return (v << 1) | (1 if dimacs_lit < 0 else 0)
+
+    @staticmethod
+    def _to_dimacs(lit: int) -> int:
+        v = (lit >> 1) + 1
+        return -v if (lit & 1) else v
+
+    def _record_empty_clause(self) -> None:
+        if self.record_proof and (not self.proof or self.proof[-1] != []):
+            self.proof.append([])
 
     def _lit_val(self, lit: int) -> int:
         a = self.assign[lit >> 1]
@@ -218,7 +195,7 @@ class CDCLSolver:
         return len(self.trail_lim)
 
     def _enqueue(self, lit: int, reason_cid: int) -> bool:
-        """Assign `lit` = True. Returns False if conflicting with existing assignment."""
+        """Assign lit = True. Returns False if conflicting with existing assignment."""
         val = self._lit_val(lit)
         if val != -1:
             return val == 1
@@ -247,25 +224,26 @@ class CDCLSolver:
                 continue
             lit = self._to_internal(dl)
             if (lit ^ 1) in seen_lits:
-                return  # Tautology
+                return
             if lit in seen_lits:
                 continue
             val = self._lit_val(lit)
             if val == 1:
-                return  # Already satisfied at level 0
+                return
             if val == 0:
-                continue  # Falsified at level 0
+                continue
             seen_lits.add(lit)
             cleaned.append(lit)
 
         if not cleaned:
             self.unsat = True
+            self._record_empty_clause()
             return
         if len(cleaned) == 1:
             if not self._enqueue(cleaned[0], -1):
                 self.unsat = True
+                self._record_empty_clause()
             return
-        # Slight initial activity boost for literals appearing in problem clauses
         for lit in cleaned:
             self._bump_var_activity(lit >> 1, 0.1)
         self._attach_clause(cleaned)
@@ -285,8 +263,6 @@ class CDCLSolver:
 
     def _decay_var_activity(self) -> None:
         self.var_inc /= self.var_decay
-
-    # -- Two-Watched-Literal Unit Propagation --
 
     def _propagate(self) -> int:
         """Run BCP using two-watched literals. Returns conflicting clause id or -1."""
@@ -312,18 +288,15 @@ class CDCLSolver:
                 cid = ws[i]
                 i += 1
                 c = clauses[cid]
-                # Ensure false_lit is in slot 1
                 if c[0] == false_lit:
                     c[0], c[1] = c[1], c[0]
                 first = c[0]
                 fa = assign[first >> 1]
                 if fa != -1 and (fa ^ (first & 1)) == 1:
-                    # Clause already satisfied by other watched literal
                     ws[j] = cid
                     j += 1
                     continue
 
-                # Search for a non-false replacement literal in c[2:]
                 found = False
                 for k in range(2, len(c)):
                     lit = c[k]
@@ -336,11 +309,9 @@ class CDCLSolver:
                 if found:
                     continue
 
-                # No replacement literal: keep watch in ws
                 ws[j] = cid
                 j += 1
                 if fa != -1:
-                    # first is FALSE -> Conflict!
                     while i < n_ws:
                         ws[j] = ws[i]
                         i += 1
@@ -350,7 +321,6 @@ class CDCLSolver:
                     self.stats.propagations += props
                     return cid
                 else:
-                    # Unit propagation of `first`
                     fv = first >> 1
                     assign[fv] = 1 ^ (first & 1)
                     level[fv] = cur_lvl
@@ -361,8 +331,6 @@ class CDCLSolver:
         self.stats.propagations += props
         return -1
 
-    # -- 1-UIP Conflict Analysis & Learned Clause Minimization --
-
     def _analyze(self, confl_cid: int) -> tuple[list[int], int]:
         """Compute 1-UIP learned clause and non-chronological backtrack level."""
         seen = self._seen
@@ -372,7 +340,7 @@ class CDCLSolver:
         trail = self.trail
         cur_lvl = len(self.trail_lim)
 
-        learnt: list[int] = [-1]  # slot 0 reserved for 1-UIP asserting literal
+        learnt: list[int] = [-1]
         to_clear: list[int] = []
         path_c = 0
         p = -1
@@ -380,7 +348,7 @@ class CDCLSolver:
         c = clauses[confl_cid]
 
         while True:
-            start = 0 if p == -1 else 1  # in reason clauses, c[0] is always the pivot `p`
+            start = 0 if p == -1 else 1
             for k in range(start, len(c)):
                 lit = c[k]
                 v = lit >> 1
@@ -393,7 +361,6 @@ class CDCLSolver:
                     else:
                         learnt.append(lit)
 
-            # Find next seen literal on trail
             while not seen[trail[idx] >> 1]:
                 idx -= 1
             p = trail[idx]
@@ -405,9 +372,8 @@ class CDCLSolver:
                 break
             c = clauses[reason[pv]]
 
-        learnt[0] = p ^ 1  # Asserting literal
+        learnt[0] = p ^ 1
 
-        # Recursive clause minimization (MiniSat style) with abstract level bitmask
         abstract_levels = 0
         for k in range(1, len(learnt)):
             abstract_levels |= 1 << (level[learnt[k] >> 1] & 63)
@@ -424,11 +390,9 @@ class CDCLSolver:
         del learnt[out_j:]
         self.stats.minimized_literals += orig_len - len(learnt)
 
-        # Clear seen flags
         for v in to_clear:
             seen[v] = 0
 
-        # Compute backtrack level and place highest-level literal at learnt[1]
         if len(learnt) == 1:
             bt_level = 0
         else:
@@ -471,14 +435,11 @@ class CDCLSolver:
                         to_clear.append(qv)
                         stack.append(q)
                     else:
-                        # Hit a decision variable or disallowed level -> rollback
                         for idx in range(top_before, len(to_clear)):
                             seen[to_clear[idx]] = 0
                         del to_clear[top_before:]
                         return False
         return True
-
-    # -- Non-Chronological Backjumping & Phase Saving --
 
     def _cancel_until(self, target_level: int) -> None:
         if len(self.trail_lim) <= target_level:
@@ -492,7 +453,7 @@ class CDCLSolver:
         for i in range(len(trail) - 1, cutoff - 1, -1):
             lit = trail[i]
             v = lit >> 1
-            phase[v] = assign[v]  # Save phase before unassigning
+            phase[v] = assign[v]
             assign[v] = -1
             reason[v] = -1
             order.insert(v)
@@ -507,11 +468,8 @@ class CDCLSolver:
         while order:
             v = order.pop_max()
             if assign[v] == -1:
-                # phase[v] == 1 -> positive lit (2*v), phase[v] == 0 -> negative lit (2*v+1)
                 return (v << 1) | (1 - self.phase[v])
         return -1
-
-    # -- Main CDCL Search Loop --
 
     def solve(self) -> list[bool] | None:
         """
@@ -524,6 +482,7 @@ class CDCLSolver:
         """
         t0 = time.perf_counter()
         if self.unsat:
+            self._record_empty_clause()
             self.stats.elapsed_ms = (time.perf_counter() - t0) * 1000.0
             return None
 
@@ -538,10 +497,13 @@ class CDCLSolver:
                 conflicts_since_restart += 1
                 if self._decision_level() == 0:
                     self.unsat = True
+                    self._record_empty_clause()
                     self.stats.elapsed_ms = (time.perf_counter() - t0) * 1000.0
                     return None
 
                 learnt, bt_level = self._analyze(confl)
+                if self.record_proof:
+                    self.proof.append([self._to_dimacs(lit) for lit in learnt])
                 self._cancel_until(bt_level)
                 if len(learnt) == 1:
                     self._enqueue(learnt[0], -1)
@@ -561,7 +523,6 @@ class CDCLSolver:
 
                 branch_lit = self._pick_branch_lit()
                 if branch_lit == -1:
-                    # All variables assigned without conflict -> SAT!
                     self.stats.elapsed_ms = (time.perf_counter() - t0) * 1000.0
                     model = [False] + [a == 1 for a in self.assign]
                     return model
@@ -569,11 +530,6 @@ class CDCLSolver:
                 self.stats.decisions += 1
                 self.trail_lim.append(len(self.trail))
                 self._enqueue(branch_lit, -1)
-
-
-# ---------------------------------------------------------------------------
-# DIMACS CNF Parser & Exact Verifier
-# ---------------------------------------------------------------------------
 
 
 def parse_dimacs(text: str) -> tuple[int, list[list[int]]]:
@@ -626,6 +582,202 @@ def verify_model(clauses: Sequence[Sequence[int]], model: Sequence[bool]) -> boo
     return True
 
 
+def format_rup_proof(proof: Sequence[Sequence[int]]) -> str:
+    """Format a RUP UNSAT proof as 0-terminated DIMACS clause lines."""
+    lines = [
+        (" ".join(str(lit) for lit in clause) + " 0") if clause else "0"
+        for clause in proof
+    ]
+    return "\n".join(lines)
+
+
+def verify_rup_proof(
+    num_vars: int,
+    clauses: Sequence[Sequence[int]],
+    proof: Sequence[Sequence[int]],
+) -> bool:
+    """
+    Independently verify a RUP (Reverse Unit Propagation) UNSAT proof.
+
+    Each clause C in `proof` must trigger a unit-propagation conflict when every
+    literal in C is assumed False under the original clauses plus prior proof
+    clauses. Returns True iff every step is valid and the empty clause is derived.
+    """
+    if not proof:
+        return False
+
+    max_var = num_vars
+    for c in clauses:
+        for dl in c:
+            if dl != 0 and abs(dl) > max_var:
+                max_var = abs(dl)
+    for c in proof:
+        for dl in c:
+            if dl != 0 and abs(dl) > max_var:
+                max_var = abs(dl)
+
+    assign: list[int] = [-1] * max_var
+    watches: list[list[int]] = [[] for _ in range(2 * max_var)]
+    db: list[list[int]] = []
+    trail: list[int] = []
+    qhead = 0
+    base_conflict = False
+
+    def to_internal(dl: int) -> int:
+        v = abs(dl) - 1
+        return (v << 1) | (1 if dl < 0 else 0)
+
+    def propagate() -> bool:
+        nonlocal qhead
+        while qhead < len(trail):
+            p = trail[qhead]
+            qhead += 1
+            false_lit = p ^ 1
+            ws = watches[false_lit]
+            n_ws = len(ws)
+            i = 0
+            j = 0
+            while i < n_ws:
+                cid = ws[i]
+                i += 1
+                c = db[cid]
+                if c[0] == false_lit:
+                    c[0], c[1] = c[1], c[0]
+                first = c[0]
+                fa = assign[first >> 1]
+                if fa != -1 and (fa ^ (first & 1)) == 1:
+                    ws[j] = cid
+                    j += 1
+                    continue
+
+                found = False
+                for k in range(2, len(c)):
+                    lit = c[k]
+                    la = assign[lit >> 1]
+                    if la == -1 or (la ^ (lit & 1)) == 1:
+                        c[1], c[k] = lit, false_lit
+                        watches[lit].append(cid)
+                        found = True
+                        break
+                if found:
+                    continue
+
+                ws[j] = cid
+                j += 1
+                if fa != -1:
+                    while i < n_ws:
+                        ws[j] = ws[i]
+                        i += 1
+                        j += 1
+                    del ws[j:]
+                    qhead = len(trail)
+                    return True
+                fv = first >> 1
+                assign[fv] = 1 ^ (first & 1)
+                trail.append(first)
+            del ws[j:]
+        return False
+
+    def add_base_clause(raw_lits: Sequence[int]) -> None:
+        nonlocal base_conflict
+        if base_conflict:
+            return
+        seen: set[int] = set()
+        cleaned: list[int] = []
+        for dl in raw_lits:
+            if dl == 0:
+                continue
+            lit = to_internal(dl)
+            if (lit ^ 1) in seen:
+                return
+            if lit in seen:
+                continue
+            a = assign[lit >> 1]
+            if a != -1:
+                if (a ^ (lit & 1)) == 1:
+                    return
+                continue
+            seen.add(lit)
+            cleaned.append(lit)
+
+        if not cleaned:
+            base_conflict = True
+            return
+        if len(cleaned) == 1:
+            u = cleaned[0]
+            a = assign[u >> 1]
+            if a != -1:
+                if (a ^ (u & 1)) == 0:
+                    base_conflict = True
+                return
+            assign[u >> 1] = 1 ^ (u & 1)
+            trail.append(u)
+            if propagate():
+                base_conflict = True
+            return
+
+        cid = len(db)
+        db.append(cleaned)
+        watches[cleaned[0]].append(cid)
+        watches[cleaned[1]].append(cid)
+
+    for c in clauses:
+        add_base_clause(c)
+
+    for step in proof:
+        step_nonzero = [dl for dl in step if dl != 0]
+        if base_conflict:
+            if not step_nonzero:
+                return True
+            continue
+
+        seen_step: set[int] = set()
+        step_lits: list[int] = []
+        tautology = False
+        for dl in step_nonzero:
+            lit = to_internal(dl)
+            if (lit ^ 1) in seen_step:
+                tautology = True
+                break
+            if lit not in seen_step:
+                seen_step.add(lit)
+                step_lits.append(lit)
+
+        if tautology:
+            continue
+        if not step_lits:
+            return False
+
+        saved_trail = len(trail)
+        conflict = False
+        for lit in step_lits:
+            neg = lit ^ 1
+            nv = neg >> 1
+            a = assign[nv]
+            if a != -1:
+                if (a ^ (neg & 1)) == 0:
+                    conflict = True
+                    break
+            else:
+                assign[nv] = 1 ^ (neg & 1)
+                trail.append(neg)
+
+        if not conflict:
+            conflict = propagate()
+
+        for i in range(len(trail) - 1, saved_trail - 1, -1):
+            assign[trail[i] >> 1] = -1
+        del trail[saved_trail:]
+        qhead = saved_trail
+
+        if not conflict:
+            return False
+
+        add_base_clause(step_nonzero)
+
+    return False
+
+
 def _at_most_one_pairwise(lits: Sequence[int]) -> list[list[int]]:
     res: list[list[int]] = []
     n = len(lits)
@@ -635,36 +787,27 @@ def _at_most_one_pairwise(lits: Sequence[int]) -> list[list[int]]:
     return res
 
 
-# ---------------------------------------------------------------------------
-# Problem Encoders & Independent Domain Verifiers
-# ---------------------------------------------------------------------------
-
-
 def encode_sudoku(grid: Sequence[Sequence[int]]) -> tuple[int, list[list[int]]]:
     """Encode a 9x9 Sudoku puzzle into CNF (729 variables)."""
     def var(r: int, c: int, d: int) -> int:
-        return r * 81 + c * 9 + d  # d in 1..9 -> 1..729
+        return r * 81 + c * 9 + d
 
     clauses: list[list[int]] = []
-    # Cell constraints: each cell has exactly one digit
     for r in range(9):
         for c in range(9):
             lits = [var(r, c, d) for d in range(1, 10)]
             clauses.append(lits)
             clauses.extend(_at_most_one_pairwise(lits))
-    # Row constraints
     for r in range(9):
         for d in range(1, 10):
             lits = [var(r, c, d) for c in range(9)]
             clauses.append(lits)
             clauses.extend(_at_most_one_pairwise(lits))
-    # Column constraints
     for c in range(9):
         for d in range(1, 10):
             lits = [var(r, c, d) for r in range(9)]
             clauses.append(lits)
             clauses.extend(_at_most_one_pairwise(lits))
-    # 3x3 box constraints
     for br in range(0, 9, 3):
         for bc in range(0, 9, 3):
             for d in range(1, 10):
@@ -675,7 +818,6 @@ def encode_sudoku(grid: Sequence[Sequence[int]]) -> tuple[int, list[list[int]]]:
                 ]
                 clauses.append(lits)
                 clauses.extend(_at_most_one_pairwise(lits))
-    # Clues
     for r in range(9):
         for c in range(9):
             if grid[r][c] != 0:
@@ -711,17 +853,14 @@ def encode_n_queens(n: int) -> tuple[int, list[list[int]]]:
         return r * n + c + 1
 
     clauses: list[list[int]] = []
-    # Exactly one queen per row
     for r in range(n):
         row_lits = [var(r, c) for c in range(n)]
         clauses.append(row_lits)
         clauses.extend(_at_most_one_pairwise(row_lits))
-    # Exactly one queen per column
     for c in range(n):
         col_lits = [var(r, c) for r in range(n)]
         clauses.append(col_lits)
         clauses.extend(_at_most_one_pairwise(col_lits))
-    # At most one queen per diagonal
     for d in range(-(n - 1), n):
         diag = [var(r, r - d) for r in range(n) if 0 <= r - d < n]
         if len(diag) > 1:
@@ -782,10 +921,8 @@ def encode_pigeonhole(pigeons: int, holes: int) -> tuple[int, list[list[int]]]:
         return p * holes + h + 1
 
     clauses: list[list[int]] = []
-    # Every pigeon must be in at least one hole
     for p in range(pigeons):
         clauses.append([var(p, h) for h in range(holes)])
-    # No two pigeons may share a hole
     for h in range(holes):
         for p1 in range(pigeons):
             for p2 in range(p1 + 1, pigeons):
@@ -807,17 +944,9 @@ def generate_random_3sat(
     return num_vars, clauses
 
 
-# ---------------------------------------------------------------------------
-# Benchmark & Verification Suite
-# ---------------------------------------------------------------------------
-
-
 def run_benchmarks() -> None:
-    print("=" * 76)
     print("CDCL Boolean SAT Solver - Verification & Benchmark Suite")
-    print("=" * 76)
 
-    # 1. Hard 9x9 Sudoku (Arto Inkala's "World's Hardest Sudoku", 2012)
     hard_sudoku = [
         [8, 0, 0, 0, 0, 0, 0, 0, 0],
         [0, 0, 3, 6, 0, 0, 0, 0, 0],
@@ -830,7 +959,6 @@ def run_benchmarks() -> None:
         [0, 9, 0, 0, 0, 0, 4, 0, 0],
     ]
     nv, clauses = encode_sudoku(hard_sudoku)
-    # Also test DIMACS round-trip parser on the Sudoku CNF!
     dimacs_str = to_dimacs(nv, clauses)
     nv_parsed, clauses_parsed = parse_dimacs(dimacs_str)
     assert nv_parsed == nv and len(clauses_parsed) == len(clauses)
@@ -856,7 +984,6 @@ def run_benchmarks() -> None:
         if r in (2, 5):
             print("      ------+-------+------")
 
-    # 2. N-Queens (N=12)
     nv, clauses = encode_n_queens(12)
     solver = CDCLSolver(nv)
     solver.add_clauses(clauses)
@@ -872,12 +999,10 @@ def run_benchmarks() -> None:
         f"    Columns by row: {queens}"
     )
 
-    # 3. Graph 3-Coloring: Petersen Graph (10 nodes, 15 edges -> 3-colorable SAT)
-    #    plus K4 (4-clique -> UNSAT sanity check)
     petersen_edges = [
-        (0, 1), (1, 2), (2, 3), (3, 4), (4, 0),  # outer pentagon
-        (5, 7), (7, 9), (9, 6), (6, 8), (8, 5),  # inner pentagram
-        (0, 5), (1, 6), (2, 7), (3, 8), (4, 9),  # spokes
+        (0, 1), (1, 2), (2, 3), (3, 4), (4, 0),
+        (5, 7), (7, 9), (9, 6), (6, 8), (8, 5),
+        (0, 5), (1, 6), (2, 7), (3, 8), (4, 9),
     ]
     nv, clauses = encode_graph_k_coloring(10, petersen_edges, k=3)
     solver = CDCLSolver(nv)
@@ -896,36 +1021,36 @@ def run_benchmarks() -> None:
 
     k4_edges = [(0, 1), (0, 2), (0, 3), (1, 2), (1, 3), (2, 3)]
     nv_k4, cl_k4 = encode_graph_k_coloring(4, k4_edges, k=3)
-    s_k4 = CDCLSolver(nv_k4)
+    s_k4 = CDCLSolver(nv_k4, record_proof=True)
     s_k4.add_clauses(cl_k4)
     assert s_k4.solve() is None, "K4 is NOT 3-colorable"
+    assert verify_rup_proof(nv_k4, cl_k4, s_k4.proof), "Invalid RUP proof on K4"
     print(
-        f"    K4 3-Coloring check: UNSAT (verified) | time={s_k4.stats.elapsed_ms:.2f}ms | "
-        f"conflicts={s_k4.stats.conflicts}"
+        f"    K4 3-Coloring check: UNSAT (RUP proof VALID, {len(s_k4.proof)} steps) | "
+        f"time={s_k4.stats.elapsed_ms:.2f}ms | conflicts={s_k4.stats.conflicts}"
     )
 
-    # 4. Pigeonhole Principle PHP-5 (6 pigeons, 5 holes -> UNSAT)
     nv, clauses = encode_pigeonhole(6, 5)
-    solver = CDCLSolver(nv)
+    solver = CDCLSolver(nv, record_proof=True)
     solver.add_clauses(clauses)
     model = solver.solve()
     assert model is None, "PHP-5 must be UNSAT"
+    assert verify_rup_proof(nv, clauses, solver.proof), "Invalid RUP proof on PHP-5"
     s = solver.stats
     print(
         f"\n[4] Pigeonhole Principle PHP-5 (6 pigeons, 5 holes | {nv} vars, {len(clauses)} clauses)\n"
-        f"    Result: UNSAT (proven) | time={s.elapsed_ms:.2f}ms | "
+        f"    Result: UNSAT (RUP proof VALID, {len(solver.proof)} steps) | time={s.elapsed_ms:.2f}ms | "
         f"decisions={s.decisions} | conflicts={s.conflicts} | "
         f"restarts={s.restarts} | learned={s.learned_clauses} | min_lits={s.minimized_literals}"
     )
 
-    # 5. Random 3-SAT near phase transition (ratio ~4.26)
     print("\n[5] Random 3-SAT at Phase Transition (50 vars, 213 clauses, ratio=4.26)")
     sat_count = 0
     unsat_count = 0
     total_ms = 0.0
     for seed in range(1, 9):
         nv, clauses = generate_random_3sat(50, ratio=4.26, seed=seed)
-        solver = CDCLSolver(nv)
+        solver = CDCLSolver(nv, record_proof=True)
         solver.add_clauses(clauses)
         model = solver.solve()
         s = solver.stats
@@ -935,10 +1060,13 @@ def run_benchmarks() -> None:
             sat_count += 1
             tag = "SAT   (verified)"
         else:
+            assert verify_rup_proof(nv, clauses, solver.proof), (
+                f"Invalid RUP proof on seed={seed}"
+            )
             unsat_count += 1
-            tag = "UNSAT"
+            tag = f"UNSAT (RUP VALID, {len(solver.proof)} steps)"
         print(
-            f"    seed={seed:2d} | {tag:<16} | time={s.elapsed_ms:6.2f}ms | "
+            f"    seed={seed:2d} | {tag:<29} | time={s.elapsed_ms:6.2f}ms | "
             f"conflicts={s.conflicts:4d} | learned={s.learned_clauses:4d} | "
             f"restarts={s.restarts:2d} | min_lits={s.minimized_literals:4d}"
         )
@@ -950,8 +1078,70 @@ def run_benchmarks() -> None:
         "Expected both SAT and UNSAT instances near the 4.26 phase transition"
     )
 
-    print("\nAll CDCL SAT solver benchmarks and verifications PASSED.")
+    print("\nAll CDCL SAT solver benchmarks, models, and RUP UNSAT proofs PASSED.")
+
+
+def run_cli_file(cnf_path: str, proof_target: str | None) -> None:
+    with open(cnf_path, "r", encoding="utf-8") as fh:
+        num_vars, clauses = parse_dimacs(fh.read())
+
+    solver = CDCLSolver(num_vars, record_proof=True)
+    solver.add_clauses(clauses)
+    model = solver.solve()
+    s = solver.stats
+
+    if model is not None:
+        assert verify_model(clauses, model), "Generated model failed verification"
+        print(
+            f"SAT (verified) | vars={num_vars} | clauses={len(clauses)} | "
+            f"time={s.elapsed_ms:.2f}ms | decisions={s.decisions} | "
+            f"conflicts={s.conflicts} | props={s.propagations}"
+        )
+        lits = " ".join(str(v if model[v] else -v) for v in range(1, num_vars + 1))
+        print(f"v {lits} 0")
+    else:
+        assert verify_rup_proof(num_vars, clauses, solver.proof), (
+            "Generated RUP UNSAT proof failed verification"
+        )
+        print(
+            f"UNSAT (RUP proof VALID, {len(solver.proof)} steps) | "
+            f"vars={num_vars} | clauses={len(clauses)} | "
+            f"time={s.elapsed_ms:.2f}ms | decisions={s.decisions} | "
+            f"conflicts={s.conflicts} | learned={s.learned_clauses}"
+        )
+        if proof_target is not None:
+            proof_text = format_rup_proof(solver.proof)
+            if proof_target == "-":
+                print(proof_text)
+            else:
+                with open(proof_target, "w", encoding="utf-8") as out:
+                    out.write(proof_text + "\n")
+                print(f"Wrote RUP proof to {proof_target}")
+
+
+def main(argv: Sequence[str] | None = None) -> None:
+    parser = argparse.ArgumentParser(
+        description="Pure-Python CDCL Boolean SAT Solver with RUP UNSAT proof verification."
+    )
+    parser.add_argument(
+        "--cnf",
+        metavar="PATH",
+        help="Path to a DIMACS CNF file to solve (runs built-in benchmarks if omitted).",
+    )
+    parser.add_argument(
+        "--proof",
+        nargs="?",
+        const="-",
+        default=None,
+        metavar="PATH",
+        help="Emit verified RUP UNSAT proof (stdout if no path given, or write to PATH).",
+    )
+    args = parser.parse_args(argv)
+    if args.cnf is not None:
+        run_cli_file(args.cnf, args.proof)
+    else:
+        run_benchmarks()
 
 
 if __name__ == "__main__":
-    run_benchmarks()
+    main()
